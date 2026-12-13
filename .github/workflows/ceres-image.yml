@@ -1,0 +1,90 @@
+# Fork-only: builds the image ceres runs while scryer-media/weaver#156
+# (trusted-proxy sign-in) is under review. Weaver 0.17.9 (release-0.17.9,
+# bc97f310) plus that one commit, built the way upstream's
+# rust-package-linux-x86_64-portable job builds release binaries.
+name: ceres image
+
+# A push to this branch builds it (workflow_dispatch needs the file on the
+# default branch, and this one must stay off it).
+on:
+  push:
+    branches: ["ceres/0.17.9-proxy-sign-in"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  NODE_VERSION: "26"
+  IMAGE: ghcr.io/hackworth/weaver
+  TAG: 0.17.9-proxy-sign-in
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    env:
+      AWS_LC_SYS_USE_SYSTEM: "0"
+      AWS_LC_SYS_STATIC: "1"
+      AWS_LC_SYS_SMALL: "0"
+      AWS_LC_SYS_CMAKE_BUILDER: "0"
+      CFLAGS_x86_64_unknown_linux_musl: "-DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden"
+      CXXFLAGS_x86_64_unknown_linux_musl: "-DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: apps/weaver-web/package-lock.json
+      - name: Build web app
+        working-directory: apps/weaver-web
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools mold nasm
+      - name: Set target CPU flags
+        run: |
+          printf 'RUSTFLAGS=%s\n' "$(cargo run -p xtask --locked -- print-rustflags --ci --target x86_64-unknown-linux-musl --lane portable)" >> "$GITHUB_ENV"
+      - name: Build release binary
+        run: |
+          export CC_x86_64_unknown_linux_musl="musl-gcc"
+          export JEMALLOC_SYS_WITH_LG_PAGE=12
+          entropy_headers="$(bash .github/scripts/prepare-musl-entropy.sh "$RUNNER_TEMP")"
+          export AWS_LC_SYS_CFLAGS="${CFLAGS_x86_64_unknown_linux_musl} -idirafter ${entropy_headers}"
+          mold -run cargo build -p weaver --release --locked --target x86_64-unknown-linux-musl
+          if readelf -d target/x86_64-unknown-linux-musl/release/weaver | grep -q '(NEEDED)'; then
+            echo "release binary has dynamic native dependencies" >&2
+            exit 1
+          fi
+      - name: Assemble Docker context
+        run: |
+          mkdir -p context/amd64
+          install -m 0755 target/x86_64-unknown-linux-musl/release/weaver context/amd64/weaver
+          cp docker/entrypoint.sh context/
+      - name: Build and push image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --push \
+            --file docker/weaver.Dockerfile \
+            --label org.opencontainers.image.source=https://github.com/hackworth/weaver \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$TAG" \
+            --tag "$IMAGE:$TAG" \
+            context
